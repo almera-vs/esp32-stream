@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ESP32 CSI + Audio</title>
+  <link rel="stylesheet" href="static/style.css" />
+</head>
+<body>
+  <header><h1>ESP32 — CSI + Audio</h1></header>
+
+  <section class="panel">
+    <div class="row">
+      <label class="switch"><input type="checkbox" id="csi-toggle" /> CSI</label>
+      <span id="csi-title" class="title">—</span>
+    </div>
+    <canvas id="waterfall" class="waterfall"></canvas>
+    <canvas id="motion-chart" class="motion-chart" height="160"></canvas>
+    <div id="motion" class="motion still">· still</div>
+  </section>
+
+  <section class="panel">
+    <div class="row">
+      <button id="audio-toggle">🔊 Listen</button>
+      <label>Volume <input type="range" id="volume" min="0" max="1" step="0.01" value="1" /></label>
+      <label>Latency <input type="range" id="latency" min="50" max="400" step="10" value="200" /> <span id="latency-val">200 ms</span></label>
+      <span id="audio-status" class="status"></span>
+    </div>
+    <div class="row">
+      <button id="rec-btn" data-on="">● Record</button>
+    </div>
+    <ul id="recordings" class="recordings"></ul>
+  </section>
+
+  <script src="static/app.js"></script>
+</body>
+</html>

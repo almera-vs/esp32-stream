@@ -1,0 +1,412 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+
+\hypersetup{colorlinks=true, linkcolor=black, urlcolor=blue!60!black}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  keywordstyle=\bfseries,
+  commentstyle=\color{gray},
+  frame=single,
+  framerule=0.3pt,
+  breaklines=true,
+  columns=fullflexible
+}
+
+\title{\textbf{ESP32 Wi-Fi CSI + Audio Streaming Pipeline}\\
+\large A real-time embedded data engineering project:\\
+RF channel sensing and audio acquisition from microcontroller to browser}
+\author{Mirek}
+\date{June 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+This project implements an end-to-end real-time telemetry pipeline that streams two
+heterogeneous sensor modalities --- Wi-Fi Channel State Information (CSI) and 16\,kHz PCM
+audio --- from an ESP32-S3 microcontroller, through a Raspberry Pi ingestion server, to a
+browser-based visualization and recording client. The emphasis throughout is on data
+engineering concerns: binary wire protocols, lossy-by-design transport, backpressure and
+drop policies at every stage, rate control via a feedback loop, fan-out pub/sub
+distribution, and durable storage. The CSI stream is additionally processed into a live
+presence/motion detector using per-subcarrier background subtraction and an
+asymmetric-EMA adaptive noise floor. The document also covers a non-trivial embedded
+debugging case: a silently corrupted CSI source that produced syntactically valid but
+physically meaningless data, and the data-validation tooling built to detect it.
+\end{abstract}
+
+\section{System Overview}
+
+\subsection{Hardware}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Device} & \textbf{Role} & \textbf{Notes} \\
+\midrule
+ESP32-S3-DevKitC-1 & Edge sensor node & Dual-core Xtensa LX7, Wi-Fi radio, 8\,MB flash \\
+INMP441 & MEMS microphone & 24-bit I\textsuperscript{2}S, soldered directly onto the ESP32 board \\
+Raspberry Pi 3B+ & Ingestion server & Headless, systemd-managed, reachable over Tailscale \\
+Mac & Client \& dev machine & Browser client, firmware builds (PlatformIO), analysis tools \\
+\bottomrule
+\end{tabular}
+\caption{Bill of materials and roles.}
+\end{table}
+
+A practical hardware note: the INMP441 is \emph{soldered directly onto the ESP32 board}
+rather than connected over jumper wires. The I\textsuperscript{2}S bus clocks at
+$16\,\text{kHz} \times 64 = 1.024$\,MHz; on loose wiring this picked up audible noise and
+bit errors, which disappeared entirely once the signal path was shortened to
+board-to-board solder joints. Garbage suppressed at the analog/digital boundary is
+garbage that no downstream stage has to filter out.
+
+\subsection{Topology}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  node distance=8mm and 14mm,
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=9mm, inner sep=2mm, font=\small},
+  lbl/.style={font=\scriptsize\ttfamily, midway},
+  flow/.style={-{Stealth[length=2.5mm]}, thick}
+]
+\node[box] (esp) {ESP32-S3\\ \scriptsize firmware (C++)};
+\node[box, right=of esp] (pi) {Raspberry Pi 3B+\\ \scriptsize aiohttp server :8080};
+\node[box, right=of pi] (mac) {Browser (Mac)\\ \scriptsize Canvas + WebAudio};
+\node[box, below=6mm of esp, draw=gray, text=gray] (mic) {INMP441\\ \scriptsize I\textsuperscript{2}S, soldered};
+\node[box, below=6mm of pi, draw=gray, text=gray] (wav) {WAV recordings\\ \scriptsize on-disk};
+
+\draw[flow] (mic) -- node[lbl, right] {I2S 1.024 MHz} (esp);
+\draw[flow, transform canvas={yshift=2.5mm}] (esp) -- node[lbl, above] {UDP 5006 audio} (pi);
+\draw[flow] (esp) -- node[lbl, below=0.5mm] {UDP 5005 CSI} (pi);
+\draw[flow, transform canvas={yshift=-4.5mm}, dashed] (pi) -- node[lbl, below] {UDP 5008 keepalive} (esp);
+\draw[flow, transform canvas={yshift=2.5mm}] (pi) -- node[lbl, above] {WS /ws/audio} (mac);
+\draw[flow] (pi) -- node[lbl, below=0.5mm] {WS /ws/csi} (mac);
+\draw[flow] (pi) -- node[lbl, right] {16 kHz PCM} (wav);
+\end{tikzpicture}
+\caption{Data flow. Solid arrows carry payload; the dashed arrow is the control-plane
+feedback loop that \emph{generates} the CSI stream (Section~\ref{sec:keepalive}).}
+\end{figure}
+
+The pipeline is deliberately split into three tiers with distinct responsibilities:
+
+\begin{description}[leftmargin=2em, style=nextline]
+\item[Edge (ESP32-S3)] Acquisition only. Samples are framed into compact binary
+  datagrams and pushed out as fast as they are produced. No buffering beyond what is
+  needed to amortize packet overhead; no retransmission.
+\item[Ingest (Raspberry Pi)] Stateless fan-out hub. Receives UDP, validates frames,
+  republishes to any number of WebSocket subscribers, and optionally persists audio to
+  WAV. Also runs the keepalive control loop.
+\item[Client (browser)] All signal processing and rendering. Parsing the binary CSI
+  header, amplitude extraction, background subtraction, motion scoring, waterfall
+  rendering and audio playback all happen client-side, keeping the Pi's CPU budget
+  trivial.
+\end{description}
+
+\section{Edge Tier: Firmware Data Acquisition}
+
+The firmware (\texttt{src/main.cpp}, Arduino-ESP32 3.x on ESP-IDF 5.5 via the
+\texttt{pioarduino} platform) runs two independent producers on the two LX7 cores.
+
+\subsection{Audio path (core 1)}
+
+The INMP441 delivers 24-bit samples in 32-bit I\textsuperscript{2}S frames at 16\,kHz.
+The main loop performs a small fixed-point DSP chain per sample:
+
+\begin{enumerate}[itemsep=1pt]
+\item \texttt{raw >{}> 8} --- extract the 24-bit sample from the 32-bit frame;
+\item \texttt{(raw24 $\times$ GAIN) >{}> 8} --- digital gain (default $20\times$) and
+  rescale into the 16-bit range;
+\item saturating clip to $[-32768, 32767]$.
+\end{enumerate}
+
+Four 128-sample DMA reads are coalesced into one 1024-byte UDP datagram
+(\texttt{READS\_PER\_PACKET = 4}). This packetization constant was tuned empirically:
+sending one datagram per DMA read exhausted the lwIP \texttt{pbuf} pool
+(\texttt{ENOMEM}, errno 12) under load, while $4\times$ coalescing cuts the packet rate
+to 31.25\,pkt/s for the same 32\,kB/s payload --- a classic throughput-vs-buffer-pressure
+trade-off resolved at the producer. When \texttt{endPacket()} still reports failure, the
+loop backs off 2\,ms instead of flooding a saturated stack.
+
+\subsection{CSI path (core 0) and the ISR-to-task handoff}
+
+Wi-Fi CSI is the physical-layer channel estimate the radio computes for every received
+frame: one complex coefficient $(I, Q)$ per OFDM subcarrier (64--128 subcarriers
+depending on the frame type, int8 pairs). It is exposed via
+\texttt{esp\_wifi\_set\_csi\_rx\_cb()}, which fires \emph{in the Wi-Fi driver task on
+core 0} --- a context where blocking or doing real work is prohibited.
+
+The firmware therefore uses a standard producer/consumer split:
+
+\begin{itemize}[itemsep=1pt]
+\item the callback only copies the record (RSSI, noise floor, $\le$256 bytes of IQ) into
+  a 16-deep FreeRTOS queue with a zero-tick timeout --- \textbf{if the queue is full, the
+  record is dropped}, never blocked on;
+\item a dedicated sender task pinned to core 0 drains the queue, prepends a 20-byte
+  header and transmits over a \emph{separate} UDP socket, so CSI traffic cannot interleave
+  half-written audio packets.
+\end{itemize}
+
+This ``drop at the producer, never block the hot path'' policy recurs at every stage of
+the pipeline (Section~\ref{sec:hub}).
+
+\subsection{Wire format}
+
+CSI frames use a compact little-endian header (RuView ADR-018 layout) with a magic
+number for cheap demultiplexing and validation:
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}rlll@{}}
+\toprule
+\textbf{Offset} & \textbf{Size} & \textbf{Field} & \textbf{Notes} \\
+\midrule
+0  & 4 & magic            & \texttt{0xC5110001}; gate for parsers and the ingest server \\
+4  & 1 & node\_id         & sensor identity (multi-node ready) \\
+5  & 1 & n\_antennas      & 1 \\
+6  & 2 & n\_subcarriers   & 64 or 128 depending on frame type \\
+8  & 4 & freq\_mhz        & derived from the AP channel at association time \\
+12 & 4 & sequence         & monotonic; enables loss measurement downstream \\
+16 & 1 & rssi             & dBm, int8 \\
+17 & 1 & noise\_floor     & dBm, int8 \\
+18 & 2 & reserved         & --- \\
+20 & $2n$ & IQ payload    & int8 $(I, Q)$ pairs, one per subcarrier \\
+\bottomrule
+\end{tabular}
+\caption{CSI datagram layout (20-byte header + payload, $\le$276 bytes total).
+Audio datagrams are headerless raw PCM --- the port number is the schema.}
+\end{table}
+
+A sequence number in a UDP protocol costs four bytes and buys observability: any
+consumer can compute loss rate without coordination. The Python \texttt{struct} format
+string \texttt{"<IBBHIIbb2x"} on the receiving side is the single source of truth
+mirrored from the firmware's manual \texttt{memcpy} packing.
+
+\subsection{Transport choice}
+
+Both streams are UDP by design. For a real-time sensor feed, a stale sample is worthless:
+TCP's retransmission and head-of-line blocking would convert packet loss into
+\emph{latency} on all subsequent data, which is strictly worse than a gap. Freshness is
+prioritized over completeness at every stage --- loss is handled by \emph{measuring} it
+(sequence numbers, rate counters) rather than repairing it.
+
+Supporting firmware-level reliability decisions: modem sleep is disabled
+(\texttt{WiFi.setSleep(false)}, essential for continuous streaming), TX power is pinned
+to 19.5\,dBm, reconnection is non-blocking with a 5\,s retry interval so the audio loop
+never stalls on a dead link, and transmission is gated on link state to avoid
+\texttt{EHOSTUNREACH} storms.
+
+\section{Ingest Tier: the Raspberry Pi Server}
+
+The server (\texttt{webapp/server/}, $\sim$300 lines of Python) is a single-process
+\texttt{asyncio}/\texttt{aiohttp} application deployed as a systemd unit
+(\texttt{csi-audio.service}) on the Pi, reachable over Tailscale. It replaced an earlier
+standalone relay process; collapsing relay, web server and recorder into one event loop
+removed an entire network hop and a failure domain.
+
+\subsection{UDP ingestion}
+
+Two \texttt{asyncio} datagram endpoints (ports 5005/5006) deliver each packet to a
+synchronous callback. The CSI callback validates the magic number and minimum length
+before publishing --- malformed or foreign datagrams are dropped at the door. Both
+callbacks also record the ESP's source address, which makes the system
+\textbf{zero-configuration with respect to the sensor's IP}: the device announces itself
+by streaming, and the keepalive loop learns its address from observed traffic rather
+than from config.
+
+\subsection{Fan-out hub with bounded queues}
+\label{sec:hub}
+
+Distribution to browser clients goes through a small pub/sub primitive
+(\texttt{hub.py}): each WebSocket subscriber owns a bounded \texttt{asyncio.Queue}
+(32 frames), and \texttt{publish()} never awaits:
+
+\begin{lstlisting}[language=Python]
+def publish(self, data: bytes) -> None:
+    for q in self._queues:
+        if q.full():
+            q.get_nowait()      # drop OLDEST frame
+        q.put_nowait(data)
+\end{lstlisting}
+
+The drop-\emph{oldest} policy is the load-bearing decision. With drop-newest, a slow
+consumer (a throttled background tab, a flaky mobile link) would accumulate a
+permanently stale 32-frame backlog and render the past; with drop-oldest, it loses
+frames but always renders \emph{now}, and one slow client can never apply backpressure
+to the ingest path or to other subscribers. This is the same policy the firmware applies
+at its FreeRTOS queue --- the pipeline degrades by uniform thinning, end to end.
+
+\subsection{Keepalive: a control loop that generates the data}
+\label{sec:keepalive}
+
+CSI has a property that makes it unusual as a data source: the ESP32 computes CSI only
+for frames it \emph{receives}. An idle station overhears almost nothing, so the stream's
+sample rate is not a firmware constant --- it equals the rate of inbound traffic.
+
+The server exploits this with a demand-driven control loop (\texttt{keepalive.py}): while
+at least one client is subscribed to the CSI hub, it sends a 1-byte UDP datagram to the
+ESP at 50\,Hz. Each datagram's reception triggers one CSI callback, so \textbf{the
+keepalive rate directly sets the CSI sample rate} ($\sim$50 frames/s). When the last
+viewer disconnects, the loop goes quiet and the sensor's airtime cost drops to
+essentially zero. Notably, the ESP does not even listen on the keepalive port --- the
+payload is irrelevant; only the RF reception event matters.
+
+\subsection{Durable storage}
+
+The recorder (\texttt{recorder.py}) taps the audio callback and appends raw PCM to a
+timestamped WAV file (16\,kHz, mono, 16-bit), controlled via a REST API
+(\texttt{/api/record/*}). Listing recordings derives duration arithmetically from file
+size ($\text{seconds} = (\text{bytes} - 44)/32000$) instead of opening each file, and
+deletion validates that the name is a bare \texttt{*.wav} filename --- a path-traversal
+guard on the only user-controlled filesystem input.
+
+\section{Client Tier: In-Browser Signal Processing}
+
+The browser (\texttt{static/app.js}, vanilla JS, no framework) subscribes to both
+WebSocket feeds and does all DSP locally.
+
+\subsection{CSI parsing and amplitude extraction}
+
+Each binary frame is parsed with \texttt{DataView}/\texttt{Int8Array} views (zero-copy
+over the WebSocket \texttt{ArrayBuffer}), and per-subcarrier amplitude is computed as
+$A_k = \sqrt{I_k^2 + Q_k^2}$. A 200-frame ring buffer ($\approx$4\,s at 50\,Hz) forms the
+working window. Because the radio interleaves 64- and 128-subcarrier frames depending on
+the captured frame type, each render pass selects the \emph{dominant} frame size in the
+window and discards the minority --- a small schema-on-read step that keeps the
+downstream matrix rectangular.
+
+\subsection{Waterfall: per-subcarrier background subtraction}
+
+Raw CSI amplitude is dominated by the static multipath profile of the room. To make
+\emph{change} visible, the waterfall renders deviation from a per-subcarrier temporal
+mean:
+\[
+D_{k,t} = \bigl|A_{k,t} - \bar{A_k}\bigr|, \qquad
+\bar{A_k} = \tfrac{1}{T}\textstyle\sum_t A_{k,t},
+\]
+color-mapped through a 256-entry viridis LUT with the color scale clipped at the 99th
+percentile of $D$ (robust to single-frame outliers). A still room renders near-black;
+a person moving through the Fresnel zones renders as bright streaks across subcarriers.
+Rendering is throttled to one frame per 80\,ms, decoupling the 50\,Hz data rate from the
+paint rate.
+
+\subsection{Motion detection: asymmetric-EMA noise floor}
+
+The motion score per frame is the mean absolute frame-to-frame change,
+$m_t = \frac{1}{N}\sum_k |A_{k,t} - A_{k,t-1}|$. The detector's robustness comes from
+how the reference ``quiet'' level adapts. The noise floor $\nu$ follows an
+\textbf{asymmetric exponential moving average}:
+\[
+\nu \leftarrow
+\begin{cases}
+0.7\,\nu + 0.3\,m & m < \nu \quad\text{(falls fast)}\\
+0.997\,\nu + 0.003\,m & m \ge \nu \quad\text{(rises very slowly)}
+\end{cases}
+\]
+Sustained motion therefore cannot inflate its own detection threshold (the floor rises
+with a $\sim$5-minute time constant), while a return to stillness re-anchors it within a
+second. The displayed score is a short EMA of $m/\nu$ in units of ``$\times$ noise'',
+with motion declared above a fixed $2.2\times$ threshold. The same algorithm exists
+twice --- prototyped in Python/matplotlib (\texttt{csi\_view.py}) and ported verbatim to
+JS --- with the desktop version retained as the reference implementation.
+
+\subsection{Audio playback under a non-secure context}
+
+The Pi is served over plain HTTP, where \texttt{AudioWorklet} is unavailable (secure
+context required). Playback instead schedules each PCM chunk as an
+\texttt{AudioBufferSourceNode} started at a running \texttt{nextTime} cursor, with the
+cursor's initial lead over \texttt{currentTime} acting as a tunable jitter buffer
+(default 200\,ms). If the backlog ever exceeds target~+~300\,ms (e.g.\ after a
+background-tab stall), incoming chunks are dropped until the queue drains --- the
+drop-oldest philosophy again, applied to playout.
+
+\section{Case Study: Validating the Data Source Itself}
+
+The hardest bug in the project was a \textbf{silent data integrity failure}. The CSI
+pipeline ran end to end --- packets flowed, headers parsed, rates looked right --- but
+the IQ payload of every frame was the byte sequence $0, 1, 2, 3, \ldots$: a placeholder
+buffer from a broken driver state, not a channel measurement. Every transport-level
+health check passed while the data was physically meaningless.
+
+Two artifacts came out of the investigation:
+
+\begin{itemize}[itemsep=2pt]
+\item \texttt{csi\_analyze.py}, an offline validator that parses raw pcap captures and
+  tests the \emph{statistics} of the payload rather than its syntax: per-subcarrier
+  temporal standard deviation, the count of unique frames, and RSSI spread, ending in an
+  explicit \texttt{LIVE} / \texttt{STILL FROZEN} verdict. Real RF channels vary
+  frame-to-frame; a frozen buffer has zero temporal variance.
+\item The root cause: \texttt{WiFi.disconnect(true)} during reconnection fully powers
+  down the radio on the ESP32-S3, and after re-association the CSI engine returns the
+  stub buffer forever. The fix is a plain \texttt{WiFi.begin()}. Two secondary
+  constraints were established along the way: CSI must be enabled \emph{after}
+  association, and from the main task rather than the Wi-Fi event-handler context.
+\end{itemize}
+
+The transferable lesson is a data engineering one: \emph{schema validation is not data
+validation}. A pipeline that checks magic numbers and lengths but never looks at the
+distribution of the values will happily ship a frozen sensor's output for weeks. The
+statistical validator now provides a one-command answer to ``is this source live?''.
+
+\section{Testing and Deployment}
+
+The server has a pytest suite (\texttt{webapp/tests/}, six modules) covering the hub's
+drop-oldest semantics, CSI frame gating, recorder lifecycle and path-traversal guard,
+keepalive gating on subscriber count, and UDP ingestion. The key testability decision is
+in \texttt{make\_app()}: UDP transports and the keepalive task are started by
+\texttt{main()}, \emph{not} by the application factory, and the packet callbacks are
+exposed on the app object --- so tests inject synthetic datagrams by calling
+\texttt{on\_csi()}/\texttt{on\_audio()} directly, with no sockets and no timing
+dependence.
+
+Deployment is a two-command \texttt{rsync} + \texttt{systemd} flow: sync the tree to
+\texttt{/opt/csi-audio}, build the venv, enable \texttt{csi-audio.service}. Firmware is
+built and flashed with PlatformIO from the Mac; the pinned \texttt{pioarduino} platform
+(IDF 5.5) is itself a recorded decision, since the older Arduino core 2.x/IDF 4.4
+exhibited the frozen-CSI driver bug on the S3.
+
+\section{Throughput Summary}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lllll@{}}
+\toprule
+\textbf{Stream} & \textbf{Rate} & \textbf{Datagram} & \textbf{Bandwidth} & \textbf{Loss policy} \\
+\midrule
+Audio (PCM)     & 31.25 pkt/s & 1024 B payload      & 32 kB/s  & send-and-forget, TX backoff \\
+CSI             & $\sim$50 frames/s & 148--276 B    & $\sim$10--14 kB/s & queue drop (16) + hub drop (32) \\
+Keepalive       & 50 pkt/s (demand-driven) & 1 B    & negligible & none needed \\
+WAV storage     & on demand   & ---                 & 1.92 MB/min & durable \\
+\bottomrule
+\end{tabular}
+\caption{Per-stream characteristics. Total sustained sensor uplink $\approx$ 45 kB/s.}
+\end{table}
+
+\section{Conclusions}
+
+The project demonstrates a complete real-time data pipeline across three heterogeneous
+tiers --- C++ firmware on FreeRTOS, an asyncio ingest server, and an in-browser DSP
+client --- held together by a small hand-rolled binary protocol. The recurring design
+themes are: prefer freshness over completeness (UDP everywhere, drop-oldest at every
+queue); make loss observable instead of impossible (sequence numbers, rate counters);
+move computation to where CPU is free (all DSP in the browser, the Pi only forwards
+bytes); drive data production by demand (the keepalive loop); and validate the
+\emph{content} of a data source, not just its envelope (the frozen-CSI statistical
+validator). The same node-ID'd frame format and fan-out hub extend naturally to the next
+step: multiple CSI nodes feeding a single ingest point for spatial sensing.
+
+\end{document}

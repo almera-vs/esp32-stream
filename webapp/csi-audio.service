@@ -1,0 +1,15 @@
+[Unit]
+Description=ESP32 CSI + Audio web app
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/csi-audio
+Environment=PORT=8080
+Environment=REC_DIR=/opt/csi-audio/recordings
+ExecStart=/opt/csi-audio/.venv/bin/python -m server.app
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
